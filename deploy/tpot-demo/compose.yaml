@@ -1,0 +1,54 @@
+# Sensor-only deployment derived from telekom-security/tpotce standard.yml.
+name: aegis-tpot
+services:
+  tpotinit:
+    image: ghcr.io/telekom-security/tpotinit:24.04.1@sha256:f1f94cf3eb9447cdada3998b8e248b333e1a805ba8249760c698669626dc40ac
+    container_name: tpotinit
+    restart: unless-stopped
+    env_file: .env
+    network_mode: host
+    cap_add: [NET_ADMIN]
+    tmpfs:
+      - /tmp/etc:uid=2000,gid=2000
+      - /tmp/:uid=2000,gid=2000
+    volumes:
+      - ./compose.yaml:/tmp/tpot/docker-compose.yml:ro
+      - ./data:/data
+      - ./data/blackhole:/etc/blackhole
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+  conpot:
+    image: ghcr.io/telekom-security/conpot:24.04.1@sha256:ff37c322037ad8c1f4f05c2c93f7b60cc5f56b7f37a2c4cbc16901ec70bddb5b
+    container_name: conpot
+    depends_on:
+      tpotinit: {condition: service_healthy}
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD-SHELL", "netstat -ltn | grep -q ':80 .*LISTEN'"]
+      interval: 5s
+      timeout: 3s
+      retries: 18
+    read_only: true
+    tmpfs:
+      - /tmp/conpot:uid=2000,gid=2000
+    environment:
+      CONPOT_CONFIG: /etc/conpot/local.cfg
+      CONPOT_JSON_LOG: /var/log/conpot/conpot_default.json
+      CONPOT_LOG: /var/log/conpot/conpot_default.log
+      CONPOT_TEMPLATE: default
+      CONPOT_TMP: /tmp/conpot
+    ports: ["127.0.0.1:18880:80"]
+    volumes:
+      - ./data/conpot/log:/var/log/conpot
+      - ./conpot.cfg:/etc/conpot/local.cfg:ro
+  suricata:
+    image: ghcr.io/telekom-security/suricata:24.04.1@sha256:a87a16f9659809752ae2bc50cd46626eb552ab126cf61e4bee9fb5ca44bf3ce2
+    container_name: suricata
+    depends_on: [conpot]
+    restart: unless-stopped
+    network_mode: service:conpot
+    cap_add: [NET_ADMIN, NET_RAW, SYS_NICE]
+    entrypoint: ["suricata"]
+    command: ["--runmode", "single", "-i", "eth0", "-S", "/etc/aegis/agentic.rules", "-k", "none", "-l", "/var/log/suricata", "tcp", "port", "80"]
+    volumes:
+      - ./data/suricata/log:/var/log/suricata
+      - ./agentic.rules:/etc/aegis/agentic.rules:ro

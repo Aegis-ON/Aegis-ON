@@ -1,0 +1,16 @@
+[Unit]
+Description=Aegis continuous %i log collector
+After=aegis-api.service docker.service
+Requires=aegis-api.service
+StartLimitIntervalSec=0
+[Service]
+User=ubuntu
+SupplementaryGroups=2000
+WorkingDirectory=/home/ubuntu/aegis-demo/app
+EnvironmentFile=/home/ubuntu/aegis-demo/app/deploy/tpot-demo/%i.env
+ExecStart=/home/ubuntu/aegis-demo/venv/bin/python scripts/follow_sensor_log.py --source %i --sensor-id tpot-%i --collector-id tpot-%i --input ${INPUT} --state /home/ubuntu/aegis-demo/state/%i-cursor.sqlite3 --token-file /home/ubuntu/aegis-demo/state/tpot-%i.token
+UMask=0077
+Restart=always
+RestartSec=2
+[Install]
+WantedBy=multi-user.target

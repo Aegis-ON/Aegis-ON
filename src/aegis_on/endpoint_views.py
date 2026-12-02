@@ -62,12 +62,41 @@ def build_endpoint_groups(analyses: list[dict[str, Any]], detections: list[dict[
                     'endpoint_id': _group_id(analysis_id, category, key),
                     'analysis_id': analysis_id, 'input_type': kind,
                     'analyzed_at': batch.get('analyzed_at'), 'host': host,
+                    'asset_type': 'sensor' if category == 'sensor' else 'host',
                     'identity_scope': 'single_analysis', 'attribution': certainty,
                     'events': [], 'detections': [],
                 }
             return groups[group_key]
 
-        if kind in ('sysmon', 'auth') or (kind == 'json' and batch.get('source_events')):
+        if kind == 'deception':
+            for i, source in enumerate(batch.get('source_events') or []):
+                if not isinstance(source, dict):
+                    continue
+                source = {**source, 'received_at': batch.get('received_at')}
+                sensor_key = source.get('endpoint_group') or source.get('sensor_id')
+                if isinstance(sensor_key, str) and sensor_key:
+                    target = group(
+                        'sensor', sensor_key, source.get('sensor_id'), 'collector_sensor'
+                    )
+                    target['asset_kind'] = {
+                        'Conpot': 'ot_decoy',
+                        'Suricata': 'network_sensor',
+                    }.get(source.get('log_source'), 'network_sensor')
+                    target['sensor_source'] = source.get('log_source')
+                    target['endpoint_group'] = sensor_key
+                else:
+                    target = group('unknown_event', str(i), None, 'unknown')
+                target['collector_id'] = source.get('collector_id')
+                target['events'].append(source)
+            for detection in relevant:
+                event_ids = set(detection.get('event_ids') or [])
+                matches = [g for g in groups.values() if any(e.get('event_id') in event_ids for e in g['events'])]
+                if not matches and detection.get('detection_id') in owned:
+                    ident = str(detection.get('detection_id', ''))
+                    matches = [group('unlinked_detection', ident, None, 'unknown')]
+                for target in matches:
+                    target['detections'].append(detection)
+        elif kind in ('sysmon', 'auth') or (kind == 'json' and batch.get('source_events')):
             sources = batch.get('source_events') or []
             for i, source in enumerate(sources):
                 if not isinstance(source, dict):
@@ -81,6 +110,7 @@ def build_endpoint_groups(analyses: list[dict[str, Any]], detections: list[dict[
                 else:
                     # Missing hosts cannot establish that two events are from the same device.
                     target = group('unknown_event', str(i), None, 'unknown')
+                target['asset_kind'] = 'windows_pc' if kind == 'sysmon' else 'host'
                 target['collector_id'] = source.get('collector_id')
                 target['events'].append(source)
             for detection in relevant:
@@ -131,8 +161,12 @@ def build_endpoint_groups(analyses: list[dict[str, Any]], detections: list[dict[
             merged.append(item)
             continue
         if key not in streams:
-            item['endpoint_id'] = _group_id('stream', 'collector_host', key)
-            item['identity_scope'] = 'collector_host_observation'
+            if item.get('asset_type') == 'sensor':
+                item['endpoint_id'] = _group_id('sensor', 'collector_sensor', key)
+                item['identity_scope'] = 'collector_sensor_observation'
+            else:
+                item['endpoint_id'] = _group_id('stream', 'collector_host', key)
+                item['identity_scope'] = 'collector_host_observation'
             item['analysis_ids'] = [item['analysis_id']]
             streams[key] = item
             merged.append(item)

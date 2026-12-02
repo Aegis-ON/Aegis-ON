@@ -54,10 +54,14 @@ class CollectorRegistry:
             raise ValueError('Invalid collector credential value')
         return 'active' if value else 'revoked'
 
-    def register(self, collector_id: str) -> str:
+    def register(self, collector_id: str, *, prepared_secret: str | None = None) -> str:
         if not isinstance(collector_id, str) or not _ID.fullmatch(collector_id):
             raise ValueError('Invalid collector identifier')
-        secret = secrets.token_urlsafe(32)
+        # Local provisioning may stage a generated token before committing.
+        # HTTP registration always asks the registry to generate its token.
+        if prepared_secret is not None and not re.fullmatch(r'[A-Za-z0-9_-]{43}', prepared_secret):
+            raise ValueError('Invalid prepared collector credential')
+        secret = secrets.token_urlsafe(32) if prepared_secret is None else prepared_secret
         digest = hashlib.sha256(secret.encode('ascii')).digest()
         with self.history._connection() as conn:
             self._table(conn)
