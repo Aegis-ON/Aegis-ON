@@ -1,0 +1,114 @@
+#!/usr/bin/env python3
+"""Start the exhibition console and its T-Pot sensors in a dedicated Multipass VM."""
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import subprocess
+import tarfile
+import tempfile
+import time
+import urllib.request
+
+ROOT = Path(__file__).resolve().parent
+STATE = ROOT / '.aegis-demo'
+VM = 'aegis-tpot-demo'
+REMOTE = '/home/ubuntu/aegis-demo'
+URL = 'http://127.0.0.1:8766'
+KEY = STATE / 'forward_ed25519'
+SOCKET = Path(tempfile.gettempdir()) / ('aegis-' + hashlib.sha256(str(STATE).encode()).hexdigest()[:12]) / 'ssh'
+
+
+def run(*args, **kwargs):
+    return subprocess.run(args, check=True, **kwargs)
+
+
+def guest(*args, **kwargs):
+    return run('multipass', 'exec', VM, '--', *args, **kwargs)
+
+
+def machines():
+    result = run('multipass', 'list', '--format', 'json', capture_output=True)
+    return {row['name']: row for row in json.loads(result.stdout)['list']}
+
+
+def install():
+    if VM not in machines():
+        run('multipass','launch','24.04','--name',VM,'--memory','4G','--cpus','2','--disk','9G')
+    run('multipass','start',VM)
+    guest('mkdir','-p',REMOTE+'/app')
+    guest('install','-d','-m','700',REMOTE+'/state')
+    with tempfile.TemporaryDirectory() as tmp:
+        payload = Path(tmp) / 'app.tgz'
+        with tarfile.open(payload,'w:gz') as archive:
+            for item in ['src','scripts','static','data','deploy/tpot-demo','requirements.txt']:
+                archive.add(ROOT/item,arcname=item,filter=lambda f: None if '__pycache__' in f.name else f)
+        run('multipass','transfer',payload,VM+':'+REMOTE+'/app.tgz')
+    guest('tar','xzf',REMOTE+'/app.tgz','-C',REMOTE+'/app')
+    if not KEY.exists():
+        run('ssh-keygen','-q','-t','ed25519','-N','','-f',KEY)
+    pub = Path(str(KEY)+'.pub').read_text().strip()
+    guest('python3','-c',"""import pathlib,sys
+p=pathlib.Path.home()/'.ssh/authorized_keys'
+key='restrict,port-forwarding,permitopen="127.0.0.1:8766",command="/bin/false" '+sys.argv[1]
+if key not in p.read_text().splitlines():
+    with p.open('a') as f: f.write('\\n'+key+'\\n')
+""",pub)
+    guest('sh',REMOTE+'/app/deploy/tpot-demo/install-guest.sh')
+
+
+def tunnel():
+    SOCKET.parent.mkdir(mode=0o700,exist_ok=True)
+    if SOCKET.parent.stat().st_uid != os.getuid() or SOCKET.parent.stat().st_mode & 0o077:
+        raise RuntimeError('SSH control directory must be private')
+    if subprocess.run(['ssh','-S',SOCKET,'-O','check','ubuntu@'+VM],capture_output=True).returncode == 0:
+        return
+    hostkey = guest('cat','/etc/ssh/ssh_host_ed25519_key.pub',capture_output=True,text=True).stdout
+    hosts = STATE/'known_hosts'
+    hosts.write_text(VM+' '+' '.join(hostkey.split()[:2])+'\n')
+    ip = machines()[VM]['ipv4'][0]
+    run('ssh','-fNT','-M','-S',SOCKET,'-i',KEY,'-o','IdentitiesOnly=yes','-o','BatchMode=yes',
+        '-o','StrictHostKeyChecking=yes','-o','UserKnownHostsFile=.aegis-demo/known_hosts','-o','HostKeyAlias='+VM,
+        '-o','ExitOnForwardFailure=yes','-o','ServerAliveInterval=15','-o','ServerAliveCountMax=3',
+        '-L','127.0.0.1:8766:127.0.0.1:8766','ubuntu@'+ip,cwd=ROOT)
+
+
+def start():
+    run('multipass','start',VM)
+    guest('sudo','docker','compose','--project-directory','/opt/aegis-tpot','up','-d','--wait','--wait-timeout','180')
+    guest('sudo','systemctl','start','aegis-api','aegis-follow@conpot','aegis-follow@suricata')
+    tunnel()
+    for _ in range(30):
+        try:
+            with urllib.request.urlopen(URL+'/api/v1/health',timeout=2) as response:
+                if response.status == 200:
+                    print(URL)
+                    return
+        except OSError:
+            time.sleep(1)
+    raise RuntimeError('Console failed its startup check')
+
+
+if __name__ == '__main__':
+    os.umask(0o077)
+    STATE.mkdir(mode=0o700,exist_ok=True)
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('action',nargs='?',choices=['start','install','event','verify','status','stop'],default='start')
+    action = parser.parse_args().action
+    if action == 'install':
+        install()
+        start()
+    elif action == 'start':
+        start()
+    elif action == 'event':
+        guest('curl','-fsS','--max-time','8','-o','/dev/null','-w','Conpot HTTP %{http_code}\\n',
+              '-A','pensar-apex','http://127.0.0.1:18880/')
+    elif action == 'verify':
+        guest('sudo',REMOTE+'/venv/bin/python',REMOTE+'/app/deploy/tpot-demo/verify_rotation.py')
+    elif action == 'status':
+        guest('sudo','docker','compose','--project-directory','/opt/aegis-tpot','ps')
+        guest('systemctl','is-active','aegis-api','aegis-follow@conpot','aegis-follow@suricata')
+    else:
+        subprocess.run(['ssh','-S',SOCKET,'-O','exit','ubuntu@'+VM],capture_output=True)
+        run('multipass','stop',VM)

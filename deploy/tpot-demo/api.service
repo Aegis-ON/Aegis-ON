@@ -1,0 +1,13 @@
+[Unit]
+Description=Aegis demo console
+After=network.target
+[Service]
+User=ubuntu
+WorkingDirectory=/home/ubuntu/aegis-demo/app
+Environment=PYTHONPATH=/home/ubuntu/aegis-demo/app/src
+ExecStart=/home/ubuntu/aegis-demo/venv/bin/python deploy/tpot-demo/api.py
+UMask=0077
+Restart=on-failure
+RestartSec=3
+[Install]
+WantedBy=multi-user.target

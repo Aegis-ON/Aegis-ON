@@ -1,0 +1,33 @@
+{
+  "events": [
+    {
+      "event_id": "conpot-demo-001",
+      "timestamp": "2026-11-30T01:00:00Z",
+      "sensor_id": "ot-decoy-01",
+      "source_type": "conpot",
+      "event_type": "interaction",
+      "source_ip": "198.51.100.23",
+      "source_port": 53000,
+      "destination_ip": "192.0.2.50",
+      "destination_port": 502,
+      "protocol": "tcp",
+      "service": "modbus"
+    },
+    {
+      "event_id": "suricata-demo-001",
+      "timestamp": "2026-11-30T01:00:04Z",
+      "sensor_id": "ot-nids-01",
+      "source_type": "suricata",
+      "event_type": "alert",
+      "source_ip": "198.51.100.23",
+      "source_port": 53000,
+      "destination_ip": "192.0.2.50",
+      "destination_port": 502,
+      "protocol": "tcp",
+      "service": "modbus",
+      "signature_id": 9000001,
+      "signature": "Aegis demo: Modbus request observed against decoy",
+      "severity": 2
+    }
+  ]
+}

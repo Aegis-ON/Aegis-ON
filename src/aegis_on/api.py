@@ -32,6 +32,9 @@ from .pii import PIIDetector
 from .pii_reporting import InvalidPIIInput, inspect_events
 from .sysmon import parse_sysmon
 from .auth_log import normalize_auth
+from .deception import normalize_deception
+from . import threatdefence
+from .models import Detection, DetectionSource
 from .history_store import SQLiteHistory, HistoryError, BatchConflict
 from .endpoint_views import build_endpoint_groups
 from .auth_sessions import AuthSessions, AuthConfigurationError, AuthStorageError
@@ -249,10 +252,6 @@ def analysis_console() -> FileResponse:
 
 
 @app.get('/console/replay', include_in_schema=False)
-def replay_console() -> FileResponse:
-    return FileResponse('static/replay.html', headers={'Cache-Control': 'no-store'})
-
-
 @app.get('/console', include_in_schema=False)
 @app.get('/console/endpoints', include_in_schema=False)
 @app.get('/console/detections', include_in_schema=False)
@@ -666,6 +665,86 @@ def _analyze_auth(body: bytes, collection: dict[str, str]) -> dict[str, Any]:
     return _commit_history(prepared, batch, {**collection, 'events': entries})
 
 
+def _analyze_deception(body: bytes, collection: dict[str, str]) -> dict[str, Any]:
+    try:
+        payload = json.loads(body.decode('utf-8-sig'), object_pairs_hook=_unique_object,
+                             parse_constant=_reject_nonfinite)
+        events, entries = normalize_deception(payload, collection['collector_id'])
+    except (ValueError, TypeError, UnicodeDecodeError, RecursionError, OverflowError):
+        raise HTTPException(status_code=422, detail='invalid normalized deception batch') from None
+
+    pii, mask = _pii_inspect(events, list(range(len(events))), collection.get('credential', ''))
+    refs, sources, detections = [], [], []
+    for event in events:
+        event_id = event['event_id']
+        sensor = event['sensor_id']
+        host = mask.host(sensor)
+        sensor_token = _token('SENSOR', sensor, collection['collector_id'])
+        source = {
+            'input_index': event['input_index'],
+            'event_id': mask(event_id),
+            'host': host,
+            'timestamp': event['timestamp'],
+            'log_source': 'Conpot' if event['source_type'] == 'conpot' else 'Suricata',
+            'sensor_id': sensor_token,
+            'endpoint_group': sensor_token,
+            'event_kind': event['event_kind'],
+            'protocol': mask(event['protocol']),
+            'service': mask(event['service']) if event['service'] else None,
+            'source_ip': mask(event['source_ip']),
+            'source_port': event['source_port'],
+            'destination_ip': mask(event['destination_ip']),
+            'destination_port': event['destination_port'],
+            'signature_id': event['signature_id'],
+            'signature': mask(event['signature']) if event['signature'] else None,
+            'severity': event['severity'],
+        }
+        refs.append({'input_index': event['input_index'], 'event_id': source['event_id']})
+        sources.append(source)
+
+        if event['source_type'] == 'conpot':
+            technique = 'deception-observation'
+            title = 'OT decoy interaction observed'
+            score = 64
+            evidence = [
+                'source: Conpot ICS/SCADA honeypot',
+                f"protocol: {event['protocol']} · service: {event['service'] or 'unspecified'}",
+                'A decoy interaction is an investigation signal, not proof of compromise',
+            ]
+        else:
+            technique = 'network-signature'
+            title = 'Suricata signature matched'
+            score = {1: 80, 2: 68, 3: 56, 4: 44}[event['severity']]
+            evidence = [
+                f"signature: {event['signature']}",
+                f"signature id: {event['signature_id'] if event['signature_id'] is not None else 'unspecified'} · severity: {event['severity']}",
+                'Signature matches can be false positives and require analyst review',
+            ]
+            if threatdefence.matches_release(event['signature_id'], event['signature']):
+                technique = 'threatdefence-signature'
+                title = event['signature']
+                evidence.append(f'ThreatDefence agentic-attack-detections {threatdefence.VERSION}')
+        detection = Detection(
+            technique=technique,
+            title=title,
+            score=score,
+            source=DetectionSource.RULE,
+            evidence=[mask(value) for value in evidence],
+            event_ids=[source['event_id']],
+            host=host,
+        ).to_dict()
+        detections.append(detection)
+
+    sources = redact_for_display(sources)
+    summary = {'total': len(events), 'processed': len(events), 'invalid': 0,
+               'unsupported': 0, 'duplicate': 0}
+    prepared = {'refs': refs, 'conservative': detections, 'overrides': {}}
+    model = {'state': 'disabled', 'results': []}
+    batch = _history_batch('deception', prepared, sources, summary, pii, model)
+    batch['model_state'] = 'not_applicable'
+    return _commit_history(prepared, batch, {**collection, 'events': entries})
+
+
 @app.post("/api/v1/sysmon/analyze")
 async def analyze_sysmon(request: Request, analyst: str = Depends(authenticated_analyst)) -> dict[str, Any]:
     return await _analyze_sysmon(await _bounded_json_body(request))
@@ -702,7 +781,7 @@ def _collector_identity(request: Request, credentials: HTTPAuthorizationCredenti
 
 @app.post('/api/v1/ingest/{kind}')
 async def ingest_batch(kind: str, request: Request, collector_id: str = Depends(_collector_identity)) -> dict[str, Any]:
-    if kind not in ('json', 'sysmon', 'auth'):
+    if kind not in ('json', 'sysmon', 'auth', 'deception'):
         raise HTTPException(status_code=404, detail='unsupported ingestion type')
     batch_id = _collector_name(request.headers.get('idempotency-key'))
     received_at = datetime.now(timezone.utc).isoformat()
@@ -719,6 +798,8 @@ async def ingest_batch(kind: str, request: Request, collector_id: str = Depends(
             return await _analyze_sysmon(body, collection)
         if kind == 'auth':
             return await run_in_threadpool(_analyze_auth, body, collection)
+        if kind == 'deception':
+            return await run_in_threadpool(_analyze_deception, body, collection)
         try:
             payload = json.loads(body.decode('utf-8-sig'), object_pairs_hook=_unique_object,
                                  parse_constant=_reject_nonfinite)

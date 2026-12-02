@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useState } from "react";
 import { Button } from "@astryxdesign/core/Button";
 import { Selector } from "@astryxdesign/core/Selector";
+import AssetIcon, { assetKindLabel } from "./AssetIcon.jsx";
 
 const display = (value) =>
   value == null || value === "" ? "확인 불가" : String(value);
@@ -15,15 +16,19 @@ const source = (value) =>
     "semantic-baseline": "키워드 기준선",
   })[value] || display(value);
 const kind = (event) =>
-  Number(event.sysmon_event_id) === 1
-    ? "Sysmon 1 · 프로세스"
-    : Number(event.sysmon_event_id) === 3
-      ? "Sysmon 3 · 네트워크"
-      : event.outcome === "success"
-        ? "인증 성공"
-        : event.outcome === "failure"
-          ? "인증 실패"
-          : "이벤트";
+  event.event_kind === "ot_interaction"
+    ? "OT 허니팟 상호작용"
+    : event.event_kind === "network_alert"
+      ? "Suricata 규칙 경보"
+      : Number(event.sysmon_event_id) === 1
+        ? "Sysmon 1 · 프로세스"
+        : Number(event.sysmon_event_id) === 3
+          ? "Sysmon 3 · 네트워크"
+          : event.outcome === "success"
+            ? "인증 성공"
+            : event.outcome === "failure"
+              ? "인증 실패"
+              : "이벤트";
 const eventRows = (batch) =>
   batch.source_events?.length ? batch.source_events : batch.event_refs || [];
 
@@ -130,7 +135,23 @@ export function buildRelationships(detail, history) {
   };
 }
 
-function Cube({ x, y, color, label }) {
+function Cube({ x, y, color, label, assetKind }) {
+  if (assetKind) {
+    return (
+      <g>
+        <AssetIcon
+          kind={assetKind}
+          x={x - 47}
+          y={y - 57}
+          width={94}
+          height={76}
+        />
+        <text x={x} y={y + 30} textAnchor="middle" className="soc-rel-node-label">
+          {short(label, 20)}
+        </text>
+      </g>
+    );
+  }
   return (
     <g transform={`translate(${x - 20} ${y - 45})`}>
       <polygon
@@ -263,14 +284,10 @@ export default function RelationshipLayers({
             .filter((e) => e.endpoint_id)
             .map((e) => ({
               value: e.endpoint_id,
-              label: `${display(e.host)} · ${display(e.collector_id)}`,
+              label: `${assetKindLabel(e.asset_kind)} · ${display(e.host)}`,
             }))}
         />
       </div>
-      <p className="soc-rel-limit">
-        선은 저장된 포함·근거 관계입니다. 통신 경로, 실제 기기 동일성 또는 공격
-        순서를 뜻하지 않습니다.
-      </p>
       {state === "loading" && (
         <p role="status">관련 근거를 불러오는 중입니다.</p>
       )}
@@ -288,7 +305,7 @@ export default function RelationshipLayers({
                 className="soc-rel-graph"
                 viewBox="0 0 780 535"
                 role="img"
-                aria-label="선택한 호스트 관찰 묶음, 이벤트, 탐지의 저장된 관계. 아래 목록에서도 확인할 수 있습니다."
+                aria-label={`선택한 ${assetKindLabel(detail.endpoint.asset_kind)}의 관찰 묶음, 이벤트, 탐지 관계. 아래 목록에서도 확인할 수 있습니다.`}
               >
                 <g className="soc-rel-plane">
                   <polygon points="162,40 704,145 615,187 73,82" />
@@ -323,7 +340,8 @@ export default function RelationshipLayers({
                 <Cube
                   {...hostPoint}
                   color={neutral}
-                  label={detail.endpoint.host}
+                  label={`${assetKindLabel(detail.endpoint.asset_kind)} · ${detail.endpoint.host}`}
+                  assetKind={detail.endpoint.asset_kind}
                 />
                 {graph.events.map((row, i) => (
                   <Cube
@@ -355,7 +373,9 @@ export default function RelationshipLayers({
                 )}
               </svg>
               <div className="soc-rel-details">
-                <strong>{display(detail.endpoint.host)}</strong>
+                <strong>
+                  {assetKindLabel(detail.endpoint.asset_kind)} · {display(detail.endpoint.host)}
+                </strong>
                 <p>
                   수집기 {display(detail.endpoint.collector_id)} · 관찰 이벤트{" "}
                   {graph.totalEvents}건 · 탐지 {graph.totalDetections}건
@@ -433,16 +453,6 @@ export default function RelationshipLayers({
                 )}
               </div>
             </div>
-            {graph.excluded > 0 && (
-              <p className="soc-rel-limit">
-                식별 범위가 불명확한 이벤트 {graph.excluded}건은 연결하지
-                않았습니다.
-              </p>
-            )}
-            <p className="soc-rel-limit">
-              가독성을 위해 이벤트와 탐지는 각각 최대 3건만 표시합니다. 더 많은
-              이력은 이벤트·탐지 목록에서 확인하세요.
-            </p>
           </>
         )}
     </section>

@@ -19,12 +19,15 @@ class ReplayConsoleFixtureTests(unittest.TestCase):
         self.assertTrue(all('confirmed_security_incident' not in row['classification'] or row['simulated'] for row in fixture['alerts']))
         self.assertTrue(any(row['hexstrike_blocked'] and row['classification'] == 'policy_blocked' for row in fixture['alerts']))
 
-    def test_page_declares_static_boundaries_and_uses_authenticated_summary(self):
-        page = (ROOT / 'static' / 'replay.html').read_text(encoding='utf-8')
-        for required in ('LOCAL REPLAY · STATIC SNAPSHOT', '/api/v1/replay/summary', 'SIMULATED', 'BLOCKED — NOT RUN', '실시간 수집·차단 없음'):
-            self.assertIn(required, page)
-        self.assertNotIn('http://', page)
-        self.assertNotIn('https://', page)
+    def test_replay_uses_the_shared_console_and_a_separate_authenticated_summary(self):
+        from aegis_on.api import app, authenticated_analyst
+        routes = {route.path: route for route in app.routes if hasattr(route, 'path')}
+        self.assertIs(routes['/console/replay'].endpoint, routes['/console'].endpoint)
+        deps = routes['/api/v1/replay/summary'].dependant.dependencies
+        self.assertTrue(any(dep.call is authenticated_analyst for dep in deps))
+        frontend = (ROOT / 'frontend/src/App.jsx').read_text(encoding='utf-8')
+        self.assertIn('api("/api/v1/replay/summary")', frontend)
+        self.assertIn('page === "replay" && replay && <ReplayCases', frontend)
 
 
 if __name__ == '__main__':
