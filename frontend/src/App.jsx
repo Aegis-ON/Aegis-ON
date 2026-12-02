@@ -7,6 +7,7 @@ import { TextInput } from "@astryxdesign/core/TextInput";
 import { Selector } from "@astryxdesign/core/Selector";
 import { DateInput } from "@astryxdesign/core/DateInput";
 import RelationshipLayers from "./RelationshipLayers.jsx";
+import AssetIcon, { assetKindLabel } from "./AssetIcon.jsx";
 
 const fmt = (v) =>
   v === undefined || v === null || v === "" ? "확인 불가" : String(v);
@@ -36,15 +37,28 @@ const src = (s) =>
     "semantic-baseline": "키워드 기준선",
   })[s] || fmt(s);
 const kind = (e) =>
-  Number(e.sysmon_event_id) === 1
-    ? "Sysmon 1 · 프로세스"
-    : Number(e.sysmon_event_id) === 3
-      ? "Sysmon 3 · 네트워크"
-      : e.outcome === "success"
-        ? "인증 성공"
-        : e.outcome === "failure"
-          ? "인증 실패"
-          : "유형 확인 불가";
+  e.event_kind === "ot_interaction"
+    ? "OT 허니팟 상호작용"
+    : e.event_kind === "network_alert"
+      ? "Suricata 규칙 경보"
+      : Number(e.sysmon_event_id) === 1
+        ? "Sysmon 1 · 프로세스"
+        : Number(e.sysmon_event_id) === 3
+          ? "Sysmon 3 · 네트워크"
+          : e.outcome === "success"
+            ? "인증 성공"
+            : e.outcome === "failure"
+              ? "인증 실패"
+              : "유형 확인 불가";
+const techniqueLabel = (value) =>
+  ({
+    "deception-observation": "OT 허니팟 관측",
+    "network-signature": "Suricata 규칙 매칭",
+    "threatdefence-signature": "ThreatDefence 규칙 매칭",
+  })[value] || fmt(value);
+const suricataSeverity = (value) =>
+  ({ 1: "높음", 2: "중간", 3: "낮음", 4: "낮음" })[Number(value)] ||
+  "확인 불가";
 const evs = (a) =>
   a.source_events?.length ? a.source_events : a.event_refs || [];
 const batchFor = (data, id) =>
@@ -73,6 +87,10 @@ const evidenceWidths = {
   host: 150,
   kind: 150,
   event_id: 360,
+  sensor: 150,
+  route: 240,
+  signal: 300,
+  severity: 130,
   source: 200,
   outcome: 100,
   related: 100,
@@ -154,64 +172,150 @@ function Panel({ title, children }) {
     </section>
   );
 }
-// Each block is one API-provided observation group, not a verified device or network node.
+const replayFilters = {
+  all: "전체", normal: "정상", needs_investigation: "검토 필요",
+  operational_anomaly: "운영 이상", policy_blocked: "정책 차단", simulated: "모의 확정사고",
+};
+const replaySeverities = ["high", "medium", "low", "informational"];
+const replaySeverity = { high: "높음", medium: "중간", low: "낮음", informational: "정보" };
+
+function ReplayCases({ snapshot }) {
+  const [filter, setFilter] = useState("all");
+  const [selectedId, select] = useState(() => new URLSearchParams(window.location.search).get("case"));
+  const rows = snapshot.alerts.filter((row) => {
+    if (filter === "all") return true;
+    if (filter === "simulated") return row.simulated;
+    if (filter === "normal") return ["normal_authorized_runtime", "normal_approved"].includes(row.classification);
+    return filter === row.classification;
+  }).sort((a, b) => replaySeverities.indexOf(a.severity) - replaySeverities.indexOf(b.severity));
+  const selected = rows.find((row) => row.case_id === selectedId) || rows[0];
+  const caseId = selected?.case_id;
+  const governed = snapshot.case_governance?.[caseId];
+  useEffect(() => {
+    if (!caseId) return;
+    const url = new URL(window.location.href);
+    if (url.searchParams.get("case") !== caseId) {
+      url.searchParams.set("case", caseId);
+      window.history.replaceState(window.history.state, "", url);
+    }
+    if (caseId !== selectedId) select(caseId);
+  }, [caseId, selectedId]);
+  const summary = snapshot.summary;
+  return <>
+    <section className="soc-metrics" aria-label="Replay 요약">
+      {[
+        ["보존 사례", summary.case_count], ["합성 사례", summary.synthetic_case_count],
+        ["이벤트", summary.event_count], ["규칙 경보", summary.alert_count],
+      ].map(([label, value]) => <div key={label}><span>{label}</span><strong>{value}</strong></div>)}
+    </section>
+    <Panel title="우선순위 검토 큐">
+      <div className="soc-event-filters" role="group" aria-label="사례 필터">
+        {Object.entries(replayFilters).map(([key, label]) => <button key={key} type="button"
+          className="soc-event-filter" aria-pressed={key === filter} onClick={() => setFilter(key)}>{label}</button>)}
+      </div>
+      <DataTable rows={rows} empty="이 분류의 사례가 없습니다." columns={[
+        ["title", "사례", row => <Button variant="ghost" label={row.title}
+          aria-label={row.title + " · " + row.case_id} aria-pressed={row.case_id === selected?.case_id}
+          onClick={() => select(row.case_id)} />],
+        ["case_id", "사례 ID"], ["severity", "심각도", row => replaySeverity[row.severity]],
+        ["evidence_event_count", "근거 이벤트"], ["synthetic", "자료", row => row.synthetic ? "합성" : "관측"],
+      ]} />
+    </Panel>
+    {selected && <>
+      <Panel title={selected.title}>
+        <p>{selected.case_id} · {selected.hexstrike_blocked ? "정책 차단 · 미실행" : selected.simulated ? "합성" : (replayFilters[selected.classification] || "정상")}</p>
+        <p>{selected.evidence_scope}</p>
+        {!selected.simulated && <p>{selected.recommended_action}</p>}
+        {governed ? <>
+          <dl className="soc-event-context">
+            <div><dt>분류</dt><dd>{governed.display_label}</dd></div>
+            <div><dt>자료 출처</dt><dd>{governed.synthetic ? "합성 데모" : "실제 관측"}</dd></div>
+            <div><dt>라벨 상태</dt><dd>{governed.label_status === "synthetic_approved" ? "합성 승인" : "보안팀 검토 대기"}</dd></div>
+            <div><dt>라벨 신뢰도</dt><dd>{replaySeverity[governed.confidence]}</dd></div>
+            <div><dt>데이터 분할</dt><dd>{governed.split === "synthetic_demo" ? "합성 데모 전용" : "미지정"}</dd></div>
+          </dl>
+          <h3>검증된 근거 경로</h3>
+          <ul className="soc-replay-paths">{governed.evidence_paths.map(path => <li key={path}><code>{path}</code></li>)}</ul>
+        </> : <p>{snapshot.case_intake_status === "unavailable" ? "인계 자료 검증 불가" : "인계 목록에 없는 사례"}</p>}
+      </Panel>
+      <Panel title="사례 타임라인">
+        <DataTable rows={snapshot.timelines?.[selected.case_id] || []} empty="보존된 타임라인이 없습니다."
+          columns={[["observed_utc", "시각 (UTC)"], ["source_type", "출처"], ["summary", "이벤트"]]} />
+      </Panel>
+    </>}
+  </>;
+}
+// Device illustrations identify the observation source; they do not claim verified inventory.
 function AssetBoard({ endpoints, disabled }) {
   const visible = endpoints.slice(0, 6);
   if (!visible.length) {
-    return <p className="soc-empty">관찰된 호스트 정보가 없습니다.</p>;
+    return <p className="soc-empty">수집된 PC·센서 관찰 정보가 없습니다.</p>;
   }
-  const positions = [
-    [27, 38],
-    [43, 44],
-    [59, 50],
-    [38, 58],
-    [54, 64],
-    [70, 70],
-  ];
+  const layerByKind = {
+    network_sensor: { left: 67, top: 26, name: "upper" },
+    ot_decoy: { left: 34, top: 47, name: "middle" },
+    windows_pc: { left: 52, top: 68, name: "lower" },
+    host: { left: 50, top: 48, name: "middle" },
+  };
+  const counts = visible.reduce((result, endpoint) => {
+    const kind = endpoint.asset_kind || "host";
+    result[kind] = (result[kind] || 0) + 1;
+    return result;
+  }, {});
+  const seen = {};
   return (
     <div className="soc-asset-board">
-      <div className="soc-asset-stage" aria-label="호스트 관찰 입체 시각화">
-        <svg
-          className="soc-asset-plane"
-          viewBox="0 0 700 350"
-          preserveAspectRatio="none"
-          aria-hidden="true"
-        >
-          <polygon
-            points="350,61 650,165 350,277 50,165"
-            fill="#10151a"
-            stroke="#55656d"
-            strokeWidth="1.5"
-          />
-          <polygon
-            points="350,277 650,165 650,178 350,290 50,178 50,165"
-            fill="#0a0d10"
-            stroke="#3e4b51"
-            strokeWidth="1"
-          />
-          <path
-            d="M 118 165 L 350 249 L 582 165 M 207 112 L 493 218 M 493 112 L 207 218"
-            fill="none"
-            stroke="#26353c"
-            strokeWidth="1"
-          />
+      <div className="soc-asset-stage" aria-label="PC·OT 허니팟·Suricata 센서의 입체 관찰 시각화">
+        <svg className="soc-asset-floor" viewBox="0 0 1000 350" preserveAspectRatio="none" aria-hidden="true">
+          <defs>
+            <linearGradient id="asset-floor-top" x1="0" y1="0" x2="0.9" y2="1">
+              <stop offset="0" stopColor="#17262b" />
+              <stop offset="1" stopColor="#0d1519" />
+            </linearGradient>
+            <linearGradient id="asset-floor-edge" x1="0" y1="0" x2="0" y2="1">
+              <stop offset="0" stopColor="#17272d" />
+              <stop offset="1" stopColor="#0b1114" />
+            </linearGradient>
+          </defs>
+          <polygon points="500,42 900,174 500,306 100,174" fill="url(#asset-floor-top)" stroke="#45616a" strokeWidth="2" />
+          <polygon points="100,174 500,306 500,322 100,190" fill="url(#asset-floor-edge)" stroke="#344a51" strokeWidth="1.5" />
+          <polygon points="500,306 900,174 900,190 500,322" fill="#0a1114" stroke="#344a51" strokeWidth="1.5" />
+          <path d="M164 174 500 285 836 174M230 174 500 263 770 174M300 174 500 240 700 174" fill="none" stroke="#254048" strokeWidth="1.2" opacity=".75" />
+          <path d="M500 65 500 286M213 136 500 229 787 136" fill="none" stroke="#21383e" strokeWidth="1" opacity=".5" />
         </svg>
         {visible.map((endpoint, index) => {
           const level = severity(endpoint.highest_score);
           const tone =
             level === "높음" ? "high" : level === "중간" ? "medium" : "neutral";
           const label = fmt(endpoint.host);
+          const typeLabel = assetKindLabel(endpoint.asset_kind);
+          const kind = endpoint.asset_kind || "host";
+          const layer = layerByKind[kind] || layerByKind.host;
+          const repeatedIndex = seen[kind] || 0;
+          seen[kind] = repeatedIndex + 1;
+          const repeatedCount = counts[kind];
+          const left = repeatedCount > 1
+            ? 18 + (64 * repeatedIndex) / (repeatedCount - 1)
+            : layer.left;
           return (
             <div
               className={`soc-asset-node ${tone}`}
+              data-kind={kind}
+              data-layer={layer.name}
               key={endpoint.endpoint_id}
               style={{
-                left: `${positions[index][0]}%`,
-                top: `${positions[index][1]}%`,
+                left: `${left}%`,
+                top: `${layer.top}%`,
               }}
             >
+                <svg className="soc-asset-podium" viewBox="0 0 180 82" aria-hidden="true">
+                <polygon points="8,27 90,4 172,27 90,53" fill="#101b1f" stroke="var(--podium-edge)" strokeWidth="1.4" />
+                <polygon points={`8,27 90,53 90,${layer.name === "lower" ? 72 : layer.name === "middle" ? 66 : 60} 8,${layer.name === "lower" ? 46 : layer.name === "middle" ? 40 : 34}`} fill="#10171a" stroke="var(--podium-edge)" strokeWidth="1" />
+                <polygon points={`90,53 172,27 172,${layer.name === "lower" ? 46 : layer.name === "middle" ? 40 : 34} 90,${layer.name === "lower" ? 72 : layer.name === "middle" ? 66 : 60}`} fill="#0b1114" stroke="var(--podium-edge)" strokeWidth="1" />
+                <path d="M20 27 90 49 160 27M90 13v35" fill="none" stroke="var(--podium-edge)" strokeWidth=".8" opacity=".65" />
+              </svg>
               <Button
-                label={`${label} · 탐지 ${fmt(endpoint.detection_count)}건 · 호스트 상세`}
+                label={`${typeLabel} ${label} · 탐지 ${fmt(endpoint.detection_count)}건 · 관찰 상세`}
                 href={
                   endpoint.endpoint_id
                     ? `/console/endpoints/${encodeURIComponent(endpoint.endpoint_id)}`
@@ -219,45 +323,27 @@ function AssetBoard({ endpoints, disabled }) {
                 }
                 isDisabled={disabled || !endpoint.endpoint_id}
                 variant="ghost"
-                className="soc-asset-cube-button"
+                className="soc-asset-icon-button"
                 style={{
-                  width: 58,
-                  height: 70,
+                  width: 112,
+                  height: 91,
                   padding: 0,
                   backgroundColor: "transparent",
                 }}
               >
-                <svg
-                  viewBox="0 0 64 74"
-                  width="58"
-                  height="70"
-                  aria-hidden="true"
-                  focusable="false"
-                >
-                  <polygon
-                    className="soc-cube-top"
-                    points="32,3 59,18 32,33 5,18"
-                  />
-                  <polygon
-                    className="soc-cube-left"
-                    points="5,18 32,33 32,68 5,53"
-                  />
-                  <polygon
-                    className="soc-cube-right"
-                    points="32,33 59,18 59,53 32,68"
-                  />
-                </svg>
+                <AssetIcon kind={kind} width={112} height={91} />
               </Button>
-              <span className="soc-asset-node-label" aria-hidden="true">
-                {label}
+              <span className="soc-asset-node-type" aria-hidden="true">
+                {typeLabel}
               </span>
+              <span className="soc-asset-node-label" aria-hidden="true">{label}</span>
             </div>
           );
         })}
       </div>
       <div className="soc-asset-list">
         <div className="soc-asset-list-heading">
-          <strong>호스트 관찰</strong>
+          <strong>호스트 · 센서 관찰</strong>
           <span>
             표시 {visible.length} / {endpoints.length}
           </span>
@@ -277,8 +363,7 @@ function AssetBoard({ endpoints, disabled }) {
                 size="sm"
               />
               <span className="soc-asset-list-meta">
-                수집기 {fmt(endpoint.collector_id)} · 이벤트{" "}
-                {fmt(endpoint.event_count)}건
+                {assetKindLabel(endpoint.asset_kind)} · 수집기 {fmt(endpoint.collector_id)} · 이벤트 {fmt(endpoint.event_count)}건
               </span>
             </div>
             <span className="soc-asset-list-count">
@@ -292,7 +377,7 @@ function AssetBoard({ endpoints, disabled }) {
           </div>
         ))}
         <Button
-          label="전체 호스트 관찰 보기"
+          label="전체 관찰 자산 보기"
           href="/console/endpoints"
           isDisabled={disabled}
           variant="ghost"
@@ -339,7 +424,10 @@ function Login() {
         );
         return;
       }
-      window.location.assign("/");
+      const params = new URLSearchParams(window.location.search);
+      const fromReplay = params.get("next") === "/console/replay";
+      const query = params.get("case") ? "?" + new URLSearchParams({ case: params.get("case") }) : "";
+      window.location.assign(fromReplay ? "/console/replay" + query : "/");
     } catch {
       setPassword("");
       setStatus(
@@ -417,6 +505,7 @@ function Console({ path }) {
     [query, setQuery] = useState(""),
     [level, setLevel] = useState("전체"),
     [source, setSource] = useState("전체"),
+    [eventFilter, setEventFilter] = useState("all"),
     [since, setSince] = useState(undefined),
     [until, setUntil] = useState(undefined);
   const detailElement = useRef(null),
@@ -428,7 +517,8 @@ function Console({ path }) {
     seq = useRef(0),
     hadFailure = useRef(false),
     secretRef = useRef(null);
-  const page = path.startsWith("/console/endpoints/")
+  const [replay, setReplay] = useState(null);
+  const page = path === "/console/replay" ? "replay" : path.startsWith("/console/endpoints/")
     ? "endpoint"
     : path === "/console/endpoints"
       ? "endpoints"
@@ -459,7 +549,10 @@ function Console({ path }) {
         },
       });
       if (r.status === 401) {
-        window.location.assign("/login");
+        const caseId = new URLSearchParams(window.location.search).get("case");
+        const query = caseId ? "&" + new URLSearchParams({ case: caseId }) : "";
+        window.location.assign(window.location.pathname === "/console/replay"
+          ? "/login?next=/console/replay" + query : "/login");
         throw new Error("세션이 만료됐습니다. 다시 로그인하세요.");
       }
       if (!r.ok)
@@ -487,6 +580,17 @@ function Console({ path }) {
     refreshInFlight.current = true;
     const n = ++seq.current;
     try {
+      if (page === "replay") {
+        const snapshot = await api("/api/v1/replay/summary");
+        if (n !== seq.current) return;
+        if (snapshot.replay_mode !== true || snapshot.live_collection !== false ||
+            snapshot.external_rule_execution !== false || !Array.isArray(snapshot.alerts) || !snapshot.summary)
+          throw new Error("사례 데이터를 읽을 수 없습니다.");
+        setReplay(snapshot);
+        setLoaded(true);
+        setError(false);
+        return;
+      }
       const requests = [["history", api("/api/v1/history")]];
       if (page === "overview" || page === "endpoints")
         requests.push(
@@ -535,11 +639,11 @@ function Console({ path }) {
           failed[name] = true;
           failures.push(
             {
-              endpoints: "호스트",
+              endpoints: "관찰 자산",
               collectors: "수집기",
               pii: "개인정보 모델",
               model: "공격 모델",
-              endpoint: "호스트 상세",
+              endpoint: "관찰 자산 상세",
             }[name],
           );
           if (name === "pii") setPii(null);
@@ -563,13 +667,7 @@ function Console({ path }) {
         );
         hadFailure.current = true;
       } else {
-        setStatus(
-          (hadFailure.current ? "화면 연결 복구됨. " : "화면 연결됨. ") +
-            (h.analyses?.length
-              ? `저장된 분석 ${h.analyses.length}건.`
-              : "아직 분석된 이력이 없습니다.") +
-            " 5초마다 갱신합니다.",
-        );
+        setStatus(hadFailure.current ? "화면 연결 복구됨." : "");
         setError(false);
         hadFailure.current = false;
       }
@@ -577,6 +675,11 @@ function Console({ path }) {
       if (n !== seq.current) return;
       hadFailure.current = true;
       setError(true);
+      if (page === "replay") {
+        setLoaded(false);
+        setStatus("Replay 사례를 불러오지 못했습니다. 새로고침으로 다시 시도하세요.");
+        return;
+      }
       setStatus(
         "화면 연결 오류: " +
           e.message +
@@ -630,12 +733,13 @@ function Console({ path }) {
   useEffect(() => {
     if (!session) return;
     refresh();
+    if (page === "replay") return;
     const timer = setInterval(refresh, 5000);
     return () => {
       clearInterval(timer);
       seq.current++;
     };
-  }, [session, refresh]);
+  }, [session, refresh, page]);
   const act = async (fn) => {
     if (busyRef.current || secretRef.current) return;
     busyRef.current = true;
@@ -806,6 +910,19 @@ function Console({ path }) {
       if (aValid !== bValid) return aValid ? -1 : 1;
       return a._eventOrder - b._eventOrder;
     });
+  const deceptionEvents = allEvents.filter(({ event }) =>
+    ["ot_interaction", "network_alert"].includes(event.event_kind),
+  );
+  const otInteractionCount = deceptionEvents.filter(
+    ({ event }) => event.event_kind === "ot_interaction",
+  ).length;
+  const networkAlertCount = deceptionEvents.filter(
+    ({ event }) => event.event_kind === "network_alert",
+  ).length;
+  const visibleEvents =
+    eventFilter === "all"
+      ? allEvents
+      : allEvents.filter(({ event }) => event.event_kind === eventFilter);
   const endpointEventMatch = (e) => {
     const group = endpoint?.endpoint,
       ids = new Set(group?.analysis_ids || [group?.analysis_id]);
@@ -855,7 +972,7 @@ function Console({ path }) {
       "탐지 결과",
       (r) => (
         <LinkButton
-          label={`${fmt(r.technique)} · ${fmt(r.title)}`}
+          label={`${techniqueLabel(r.technique)} · ${fmt(r.title)}`}
           onClick={() => openDetection(r.detection_id)}
         />
       ),
@@ -873,6 +990,35 @@ function Console({ path }) {
     ["received", "서버 수신 시각", (r) => fmt(r.batch.received_at)],
     ["host", "호스트", (r) => fmt(r.event.host)],
     ["kind", "종류", (r) => kind(r.event)],
+    ["sensor", "센서", (r) => fmt(r.event.sensor_id)],
+    [
+      "route",
+      "통신 경로",
+      (r) => {
+        const event = r.event;
+        const source = `${fmt(event.source_ip)}${event.source_port ? `:${event.source_port}` : ""}`;
+        const destination = `${fmt(event.destination_ip)}${event.destination_port ? `:${event.destination_port}` : ""}`;
+        return event.event_kind ? `${source} → ${destination}` : "확인 불가";
+      },
+    ],
+    [
+      "signal",
+      "관측 시그널",
+      (r) =>
+        r.event.event_kind === "network_alert"
+          ? fmt(r.event.signature)
+          : r.event.event_kind === "ot_interaction"
+            ? `${fmt(r.event.protocol)} · ${fmt(r.event.service)}`
+            : "확인 불가",
+    ],
+    [
+      "severity",
+      "규칙 심각도",
+      (r) =>
+        r.event.event_kind === "network_alert"
+          ? `${suricataSeverity(r.event.severity)} · ${fmt(r.event.severity)}`
+          : "해당 없음",
+    ],
     [
       "event_id",
       "이벤트 ID",
@@ -890,7 +1036,11 @@ function Console({ path }) {
       ),
     ],
     ["source", "출처", (r) => fmt(r.event.log_source)],
-    ["outcome", "인증 결과", (r) => statusLabel(r.event.outcome)],
+    [
+      "outcome",
+      "인증 결과",
+      (r) => (r.event.event_kind ? "해당 없음" : statusLabel(r.event.outcome)),
+    ],
     [
       "related",
       "관련 경고",
@@ -899,10 +1049,11 @@ function Console({ path }) {
     ],
   ];
   const hostColumns = [
+    ["asset_kind", "장비 유형", (r) => assetKindLabel(r.asset_kind)],
     ["collector_id", "수집기"],
     [
       "host",
-      "호스트 표시",
+      "관찰 이름",
       (r) => (
         <Button
           label={fmt(r.host)}
@@ -1094,7 +1245,7 @@ function Console({ path }) {
         currentDet ? (
           <>
             <h3>
-              {fmt(currentDet.technique)} · {fmt(currentDet.title)}
+              {techniqueLabel(currentDet.technique)} · {fmt(currentDet.title)}
             </h3>
             <p>
               출처 {src(currentDet.source)} · 심각도{" "}
@@ -1158,9 +1309,67 @@ function Console({ path }) {
             </p>
             <p>
               출처 {fmt(currentEvent.log_source)} · 수집기{" "}
-              {fmt(currentEvent.collector_id)} · 호스트 {fmt(currentEvent.host)}{" "}
-              · 인증 그룹 {fmt(currentEvent.auth_correlation_group)}
+              {fmt(currentEvent.collector_id)} · 호스트 {fmt(currentEvent.host)}
+              {currentEvent.auth_correlation_group &&
+                ` · 인증 그룹 ${currentEvent.auth_correlation_group}`}
             </p>
+            {["ot_interaction", "network_alert"].includes(
+              currentEvent.event_kind,
+            ) && (
+              <>
+                <h3>허니팟 · 네트워크 관측 정보</h3>
+                <dl className="soc-event-context">
+                  <div>
+                    <dt>관측 구분</dt>
+                    <dd>{kind(currentEvent)}</dd>
+                  </div>
+                  <div>
+                    <dt>센서</dt>
+                    <dd>{fmt(currentEvent.sensor_id)}</dd>
+                  </div>
+                  <div>
+                    <dt>프로토콜 · 서비스</dt>
+                    <dd>
+                      {fmt(currentEvent.protocol)} · {fmt(currentEvent.service)}
+                    </dd>
+                  </div>
+                  <div>
+                    <dt>통신 경로</dt>
+                    <dd>
+                      {fmt(currentEvent.source_ip)}
+                      {currentEvent.source_port
+                        ? `:${currentEvent.source_port}`
+                        : ""}
+                      {" → "}
+                      {fmt(currentEvent.destination_ip)}
+                      {currentEvent.destination_port
+                        ? `:${currentEvent.destination_port}`
+                        : ""}
+                    </dd>
+                  </div>
+                  {currentEvent.event_kind === "network_alert" && (
+                    <>
+                      <div>
+                        <dt>Suricata 시그니처</dt>
+                        <dd>{fmt(currentEvent.signature)}</dd>
+                      </div>
+                      <div>
+                        <dt>SID · 심각도</dt>
+                        <dd>
+                          {fmt(currentEvent.signature_id)} ·{" "}
+                          {suricataSeverity(currentEvent.severity)} (
+                          {fmt(currentEvent.severity)})
+                        </dd>
+                      </div>
+                    </>
+                  )}
+                </dl>
+                <p className="soc-warning">
+                  관측 신호는 분석가 검토용이며, 단독으로 침해나 공격을 확정하지
+                  않습니다.
+                </p>
+              </>
+            )}
             <h3>관련 경고</h3>
             <DataTable
               rows={data.detections.filter((d) =>
@@ -1273,8 +1482,9 @@ function Console({ path }) {
               {
                 {
                   overview: "관제 개요",
+                  replay: "Replay 관제",
                   endpoints: "관제 자산",
-                  endpoint: "호스트 관찰",
+                  endpoint: "관찰 자산",
                   events: "이벤트",
                   detections: "탐지",
                   history: "분석 이력",
@@ -1297,16 +1507,7 @@ function Console({ path }) {
           </div>
         </header>
         <div className="soc-content">
-          <p
-            role="status"
-            className={error ? "soc-status soc-error" : "soc-status"}
-          >
-            {status}
-          </p>
-          <p className="soc-muted">
-            화면의 가명처리된 식별 정보도 다른 정보와 연결되거나 추측될 수
-            있습니다. 공유와 보관에 주의하세요.
-          </p>
+          {status && (page !== "replay" || error) && <p role="status" className={error ? "soc-status soc-error" : "soc-status"}>{status}</p>}
           {!loaded ? (
             <p className="soc-empty">
               {error
@@ -1316,6 +1517,7 @@ function Console({ path }) {
           ) : null}
           {loaded && (
             <>
+              {page === "replay" && replay && <ReplayCases snapshot={replay} />}
               {page === "overview" && (
                 <>
                   <section className="soc-metrics">
@@ -1328,7 +1530,7 @@ function Console({ path }) {
                           (d) => severity(d.score) === "높음",
                         ).length,
                       ],
-                      ["호스트 관찰 묶음", endpoints.length],
+                      ["관찰 자산", endpoints.length],
                     ].map(([a, b]) => (
                       <div
                         key={a}
@@ -1340,9 +1542,9 @@ function Console({ path }) {
                       >
                         <span>{a}</span>
                         <strong>
-                          {a === "호스트 관찰 묶음" && !endpointSeen
+                          {a === "관찰 자산" && !endpointSeen
                             ? "—"
-                            : a === "호스트 관찰 묶음" && failedApis.endpoints
+                            : a === "관찰 자산" && failedApis.endpoints
                               ? `${b} (이전 값)`
                               : loaded
                                 ? b
@@ -1352,14 +1554,9 @@ function Console({ path }) {
                     ))}
                   </section>
                   <Panel title="관제 자산">
-                    <p className="soc-muted">
-                      각 상자는 수집기와 호스트 이름별 관찰입니다. 배치는 이해를
-                      돕는 표현이며 실제 장치의 연결 관계나 온라인 상태를
-                      의미하지 않습니다.
-                    </p>
                     {failedApis.endpoints && (
                       <p className="soc-error">
-                        호스트 정보를 불러오지 못했습니다. 이전 표시는 최신이
+                        관찰 자산 정보를 불러오지 못했습니다. 이전 표시는 최신이
                         아닐 수 있습니다.
                       </p>
                     )}
@@ -1408,14 +1605,10 @@ function Console({ path }) {
               )}
               {page === "endpoints" && (
                 <>
-                  <Panel title="호스트 관찰">
-                    <p className="soc-muted">
-                      수집기별 호스트명으로 묶습니다. 이름만으로 실제 장치
-                      동일성은 확정할 수 없습니다.
-                    </p>
+                  <Panel title="관찰 자산">
                     {failedApis.endpoints && (
                       <p className="soc-error">
-                        호스트 정보를 불러오지 못했습니다. 이전 표시는 최신이
+                        관찰 자산 정보를 불러오지 못했습니다. 이전 표시는 최신이
                         아닐 수 있습니다.
                       </p>
                     )}
@@ -1423,7 +1616,7 @@ function Console({ path }) {
                       <DataTable
                         rows={endpoints}
                         columns={hostColumns}
-                        empty="관찰된 호스트 정보가 없습니다."
+                        empty="수집된 PC·센서 관찰 정보가 없습니다."
                       />
                     )}
                   </Panel>
@@ -1431,19 +1624,19 @@ function Console({ path }) {
                 </>
               )}
               {page === "endpoint" && (
-                <Panel title="호스트 상세">
+                <Panel title="관찰 자산 상세">
                   {failedApis.endpoint && (
                     <p className="soc-error">
-                      호스트 상세 조회 실패. 이전 표시는 최신이 아닐 수
+                      관찰 자산 상세 조회 실패. 이전 표시는 최신이 아닐 수
                       있습니다.
                     </p>
                   )}
                   {endpoint ? (
                     <>
                       <p>
-                        수집기 {fmt(endpoint.endpoint?.collector_id)} · 호스트{" "}
-                        {fmt(endpoint.endpoint?.host)} · 분류{" "}
-                        {fmt(endpoint.endpoint?.attribution)} · 연결 상태 미수집
+                        {assetKindLabel(endpoint.endpoint?.asset_kind)} · 수집기{" "}
+                        {fmt(endpoint.endpoint?.collector_id)} · 관찰 이름{" "}
+                        {fmt(endpoint.endpoint?.host)} · 실제 장치 연결 상태 미수집
                       </p>
                       <h3>관련 이벤트</h3>
                       <DataTable
@@ -1490,10 +1683,50 @@ function Console({ path }) {
               )}
               {page === "events" && (
                 <Panel title="수집 이벤트">
+                  <div className="soc-event-summary" aria-label="허니팟 이벤트 요약">
+                    <div>
+                      <span>전체 이벤트</span>
+                      <strong>{allEvents.length}</strong>
+                    </div>
+                    <div>
+                      <span>OT 허니팟 상호작용</span>
+                      <strong>{otInteractionCount}</strong>
+                    </div>
+                    <div>
+                      <span>Suricata 규칙 경보</span>
+                      <strong>{networkAlertCount}</strong>
+                    </div>
+                  </div>
+                  <div
+                    className="soc-event-filters"
+                    role="group"
+                    aria-label="이벤트 유형 필터"
+                  >
+                    {[
+                      ["all", `전체 ${allEvents.length}`],
+                      ["ot_interaction", `OT 허니팟 ${otInteractionCount}`],
+                      ["network_alert", `Suricata ${networkAlertCount}`],
+                    ].map(([value, label]) => (
+                      <button
+                        key={value}
+                        type="button"
+                        className="soc-event-filter"
+                        aria-pressed={eventFilter === value}
+                        onClick={() => setEventFilter(value)}
+                      >
+                        {label}
+                      </button>
+                    ))}
+                  </div>
                   <DataTable
-                    rows={allEvents}
+                    rows={visibleEvents}
+                    wide
                     columns={eventColumns}
-                    empty="수집된 이벤트 식별 정보가 없습니다."
+                    empty={
+                      eventFilter === "all"
+                        ? "수집된 이벤트 식별 정보가 없습니다."
+                        : "선택한 유형의 이벤트가 없습니다."
+                    }
                   />
                 </Panel>
               )}

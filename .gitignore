@@ -21,3 +21,6 @@ models/
 
 # Astryx dashboard dependencies; production assets are committed for Python-only deployments.
 frontend/node_modules/
+
+# Local demo SSH identity, migration backup and settings
+.aegis-demo/

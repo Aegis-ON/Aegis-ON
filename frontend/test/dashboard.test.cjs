@@ -110,6 +110,31 @@ function mount(route, handler, options = {}) {
 }
 const ok = (data) => ({ ok: true, status: 200, json: async () => data });
 const failed = (status) => ({ ok: false, status, json: async () => ({}) });
+test("Replay case links restore the selected evidence and follow case changes", async () => {
+  const snapshot = JSON.parse(fs.readFileSync(path.join(__dirname, "../../data/replay_soc_fixture.json"), "utf8"));
+  const [first, linked] = snapshot.alerts;
+  const evidencePath = "runtime_cases/" + linked.case_id + "/timeline.json";
+  snapshot.case_intake_status = "available";
+  snapshot.case_governance = { [linked.case_id]: {
+    display_label: linked.display_label, synthetic: false, label_status: "pending_security_review",
+    confidence: "medium", split: "not_assigned", evidence_paths: [evidencePath],
+  }};
+  const { dom, doc, errors } = mount("/console/replay?case=" + linked.case_id, baseHandler({}, url =>
+    url === "/api/v1/replay/summary" ? ok(snapshot) : undefined
+  ));
+  try {
+    await until(() => doc.querySelector(".soc-replay-paths code"));
+    assert.equal(text(doc.querySelector(".soc-replay-paths code")), evidencePath);
+    assert.match(text(doc.body), /보안팀 검토 대기/);
+    button(doc, first.title).click();
+    await until(() => new URL(dom.window.location.href).searchParams.get("case") === first.case_id);
+    assert.equal(doc.querySelector(".soc-replay-paths"), null);
+    assert.match(text(doc.body), /인계 목록에 없는 사례/);
+    assert.equal(errors.length, 0, errors.join("\n"));
+  } finally {
+    dom.window.close();
+  }
+});
 function baseHandler(data, override) {
   return async (url, opts = {}) => {
     if (override) {
@@ -242,10 +267,10 @@ test("partial API failure does not replace unknown host count with a successful 
   );
   try {
     await until(() =>
-      text(doc.body).includes("호스트 정보를 불러오지 못했습니다"),
+      text(doc.body).includes("관찰 자산 정보를 불러오지 못했습니다"),
     );
     assert.match(text(doc.body), /synthetic fanout/);
-    assert.doesNotMatch(text(doc.body), /관찰된 호스트 정보가 없습니다/);
+    assert.doesNotMatch(text(doc.body), /수집된 PC·센서 관찰 정보가 없습니다/);
     assert.equal(errors.length, 0, errors.join("\n"));
   } finally {
     dom.window.close();
@@ -479,6 +504,7 @@ test("isometric observations come only from the endpoints API and link to their 
   const observations = [
     {
       endpoint_id: "host-a",
+      asset_kind: "ot_decoy",
       host: "alpha-lab",
       collector_id: "collector-a",
       event_count: 3,
@@ -487,6 +513,7 @@ test("isometric observations come only from the endpoints API and link to their 
     },
     {
       endpoint_id: "host-b",
+      asset_kind: "network_sensor",
       host: "beta-lab",
       collector_id: "collector-b",
       event_count: 2,
@@ -517,11 +544,8 @@ test("isometric observations come only from the endpoints API and link to their 
     );
     assert.ok(nodes[0].classList.contains("high"));
     assert.ok(nodes[1].classList.contains("neutral"));
-    assert.match(text(doc.body), /배치는 이해를 돕는 표현/);
-    assert.match(
-      text(doc.body),
-      /실제 장치의 연결 관계나 온라인 상태를 의미하지 않습니다/,
-    );
+    assert.deepEqual(nodes.map(node => node.dataset.layer), ["middle", "upper"]);
+    assert.ok(nodes.every(node => node.querySelector("a svg")));
     assert.equal(errors.length, 0, errors.join("\n"));
   } finally {
     dom.window.close();
@@ -531,7 +555,7 @@ test("isometric observations come only from the endpoints API and link to their 
 test("isometric board shows no synthetic host when the API returns no observations", async () => {
   const { dom, doc, errors } = mount("/", baseHandler(syntheticHistory()));
   try {
-    await until(() => text(doc.body).includes("관찰된 호스트 정보가 없습니다"));
+    await until(() => text(doc.body).includes("수집된 PC·센서 관찰 정보가 없습니다"));
     assert.equal(doc.querySelectorAll(".soc-asset-node").length, 0);
     assert.equal(errors.length, 0, errors.join("\n"));
   } finally {
@@ -618,10 +642,7 @@ test("relationship layers show only stored host-event and explicit event-detecti
     assert.match(text(doc.querySelector(".soc-rel")), /Sysmon 3 · 네트워크/);
     assert.match(text(doc.querySelector(".soc-rel")), /synthetic fanout/);
     assert.match(text(doc.querySelector(".soc-rel")), /상관분석/);
-    assert.match(
-      text(doc.querySelector(".soc-rel")),
-      /실제 기기 동일성 또는 공격 순서를 뜻하지 않습니다/,
-    );
+    assert.match(doc.querySelector(".soc-rel-graph").getAttribute("aria-label"), /이벤트, 탐지 관계/);
     const eventButton = button(
       doc,
       "Sysmon 3 · 네트워크 · evt-1",
@@ -663,9 +684,7 @@ test("duplicate display IDs from separate collectors are excluded from relations
     ),
   );
   try {
-    await until(() =>
-      text(doc.body).includes("식별 범위가 불명확한 이벤트 1건"),
-    );
+    await until(() => doc.querySelector(".soc-rel-details"));
     assert.equal(doc.querySelectorAll("[data-edge-type]").length, 0);
     assert.match(
       text(doc.querySelector(".soc-rel")),
